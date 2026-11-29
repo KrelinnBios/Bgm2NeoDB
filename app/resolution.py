@@ -48,7 +48,10 @@ def source_id(url):
         ):
             return None
         parts = parsed.path.strip("/").split("/")
-        return int(parts[1]) if len(parts) == 2 and parts[0] == "subject" else None
+        if len(parts) == 2 and parts[0] == "subject" and parts[1].isascii() and parts[1].isdigit():
+            sid = int(parts[1])
+            return sid if sid > 0 else None
+        return None
     except (ValueError, TypeError):
         return None
 
@@ -97,11 +100,15 @@ def choose(candidates, titles, types, sid, exclude=(), complete=True):
         )
 
     wanted = set().union(*(title_keys(title) for title in titles))
+    if not wanted:
+        return decision(
+            "no_match", "搜索未找到可确认的对应条目，可查看候选或补充作品来源链接。", candidates
+        )
     exact = [
         item
         for item in typed
         if wanted
-        & set().union(*(title_keys(title) for title in item.get("titles", [item["title"]])))
+        & set().union(*(title_keys(title) for title in (item.get("titles") or [item["title"]])))
         and not any(
             source_id(ref.get("url")) not in (None, sid)
             for ref in item.get("external_resources", [])

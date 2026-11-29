@@ -120,3 +120,41 @@ def test_unchanged_profile_does_not_write_metadata(database):
     assert changed == {**before, "metadata": encode({"nickname": "updated"})}
     with database.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM profile_updates").fetchone()[0] == 1
+
+
+def test_import_snapshot_batch_preserves_migrated_and_manual_and_empty_update(database):
+    src1 = collection(1, comment="unchanged")
+    src2 = collection(2, comment="before")
+    src3 = collection(3)
+    database.import_snapshot("current", "s1", [src1, src2, src3])
+    database.update(
+        "current",
+        1,
+        item=catalog_item(1),
+        plan={"after": {"shelf_type": "complete"}},
+        status="migrated",
+        resolution={"code": "matched", "basis": "source_url"},
+    )
+    database.update(
+        "current",
+        2,
+        item=catalog_item(2),
+        status="migrated",
+        resolution={"code": "matched", "basis": "manual"},
+    )
+    database.update(
+        "current", 3, item=catalog_item(3), status="conflict", resolution={"basis": "manual"}
+    )
+
+    # 空字段 update 不应报错
+    database.update("current", 1)
+
+    src2_changed = collection(2, comment="after")
+    database.import_snapshot("current", "s2", [src1, src2_changed, src3])
+    rows = {row["subject_id"]: row for row in database.rows("current")}
+    assert rows[1]["status"] == "migrated"
+    assert rows[1]["plan"] == {"after": {"shelf_type": "complete"}}
+    assert rows[2]["status"] == "pending"
+    assert rows[2]["resolution"]["basis"] == "manual"
+    assert rows[3]["status"] == "pending"
+    assert rows[3]["resolution"]["basis"] == "manual"

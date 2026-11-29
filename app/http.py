@@ -1,4 +1,5 @@
 import asyncio
+import math
 import random
 import time
 from datetime import datetime, timezone
@@ -17,25 +18,30 @@ TRANSIENT = {429, 500, 502, 503, 504}
 def retry_after(response):
     value = response.headers.get("Retry-After", "0")
     try:
-        return max(0, float(value))
+        seconds = float(value)
+        return max(0, seconds) if math.isfinite(seconds) else 0
     except ValueError:
         try:
-            return max(
-                0, (parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds()
-            )
+            seconds = (parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds()
+            return max(0, seconds) if math.isfinite(seconds) else 0
         except (TypeError, ValueError, OverflowError):
             return 0
 
 
 def origin(url: str) -> tuple:
     p = urlsplit(url)
-    return p.scheme, p.hostname, p.port or (443 if p.scheme == "https" else 80)
+    port = p.port if p.port is not None else (443 if p.scheme == "https" else 80)
+    return p.scheme, p.hostname, port
 
 
 def same_origin_url(base: str, target: str) -> str:
-    url = urljoin(base, target)
-    p = urlsplit(url)
-    if p.username or p.password or origin(url) != origin(base) or p.fragment:
+    try:
+        url = urljoin(base, target)
+        p = urlsplit(url)
+        target_origin = origin(url)
+    except ValueError:
+        raise AppError("服务器返回了其他实例或不安全的跳转地址，已停止请求。") from None
+    if p.username or p.password or target_origin != origin(base) or p.fragment:
         raise AppError("服务器返回了其他实例或不安全的跳转地址，已停止请求。")
     return url
 
@@ -140,6 +146,7 @@ class APIClient:
                     timeout=timeout,
                 )
             except httpx.RequestError:
+                self.checkpoint(deadline)
                 if not retry or failures >= 4:
                     raise RequestFailed() from None
                 response = None

@@ -608,3 +608,81 @@ async def test_oauth_state_is_bound_one_use_and_no_secret_in_authorize_url(store
     assert result["token"] == "new-token"
     with pytest.raises(AppError):
         await oauth.finish(state, "code", "session")
+
+
+@pytest.mark.parametrize(
+    ("ip", "allowed"),
+    [
+        ("10.0.0.1", False),
+        ("172.16.0.1", False),
+        ("192.168.1.1", False),
+        ("fd00::1", False),
+        ("::ffff:127.0.0.1", False),
+        ("::ffff:192.168.1.1", False),
+        ("198.18.0.1", True),
+        ("93.184.216.34", True),
+    ],
+)
+async def test_validate_instance_blocks_private_and_mapped_ips(monkeypatch, ip, allowed):
+    import socket
+
+    from app.auth import validate_instance
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [
+            (socket.AF_INET6 if ":" in ip else socket.AF_INET, 0, 0, "", (ip, 443))
+        ],
+    )
+    if allowed:
+        assert await validate_instance("neo.example") == "https://neo.example"
+    else:
+        with pytest.raises(AppError, match="公网实例"):
+            await validate_instance("neo.example")
+
+
+def test_retry_after_rejects_non_finite_and_same_origin_handles_invalid_port():
+    from app.http import retry_after, same_origin_url
+
+    assert retry_after(httpx.Response(429, headers={"Retry-After": "inf"})) == 0
+    assert retry_after(httpx.Response(429, headers={"Retry-After": "nan"})) == 0
+    with pytest.raises(AppError, match="其他实例"):
+        same_origin_url("https://neo.example", "https://neo.example:0/api/tv/1")
+    with pytest.raises(AppError, match="其他实例"):
+        same_origin_url("https://neo.example", "https://neo.example:99999/api/tv/1")
+
+
+def test_credential_store_caches_missing_lookup():
+    from app.auth import CredentialStore
+
+    lookups = 0
+
+    class CountingKeyring:
+        def get_password(self, service, key):
+            nonlocal lookups
+            lookups += 1
+            return None
+
+    store = CredentialStore(backend=CountingKeyring())
+    assert store.get("bangumi") is None
+    assert store.get("bangumi") is None
+    assert lookups == 1
+
+
+async def test_oauth_finish_rejects_empty_code_without_token_request(store):
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        return httpx.Response(200, json={"client_id": "id", "client_secret": "sec"})
+
+    oauth = OAuth(
+        store, lambda base: APIClient(base, interval=0, transport=httpx.MockTransport(handle))
+    )
+    await oauth.begin("https://neo.example", "session")
+    state = oauth.pending["state"]
+    with pytest.raises(AppError, match="授权回调无效"):
+        await oauth.finish(state, "", "session")
+    assert len(calls) == 1
+    assert oauth.pending is not None

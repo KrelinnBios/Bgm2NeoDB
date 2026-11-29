@@ -157,6 +157,10 @@ def test_known_different_bangumi_source_blocks_title_match():
         "https://bgm.tv.evil.test/subject/7",
         "https://user@bgm.tv/subject/7",
         "https://bgm.tv/subject/x",
+        "https://bgm.tv/subject/-1",
+        "https://bgm.tv/subject/0",
+        "https://bgm.tv/subject/%201",
+        "https://bgm.tv/subject/ 1",
     ],
 )
 def test_source_link_validation(url):

@@ -969,3 +969,51 @@ async def test_single_item_conflict_does_not_claim_success(engine, server):
     await engine.task
     assert not server.writes
     assert "尚未迁移成功" in engine.job["message"]
+
+
+async def test_final_pass_clears_countdown_on_pause_or_auth_error(engine, server, monkeypatch):
+    import httpx
+
+    monkeypatch.setattr("app.migrator.RESOLVE_FINAL_TIMEOUT", 5)
+    server.sources = [collection(1)]
+    original = server.handler
+    fetches = 0
+
+    def handle(request):
+        nonlocal fetches
+        if request.url.path == "/api/catalog/fetch":
+            fetches += 1
+            if fetches == 1:
+                return httpx.Response(202)
+            return httpx.Response(401)
+        return original(request)
+
+    server.handler = handle
+    await run(engine, "auto")
+    assert "countdown_deadline" not in engine.job
+    assert "phase_start_time" not in engine.job
+
+
+async def test_invalid_source_item_fails_isolated_and_503_stays_retryable(engine, server):
+    import httpx
+
+    bad = collection(1, type=99)
+    good = collection(2)
+    server.sources = [bad, good]
+    original = server.handler
+    fetches = {}
+
+    def handle(request):
+        if request.url.path == "/api/catalog/fetch":
+            sid = int(request.url.params["url"].rsplit("/", 1)[-1])
+            fetches[sid] = fetches.get(sid, 0) + 1
+            if sid == 2:
+                return httpx.Response(503)
+        return original(request)
+
+    server.handler = handle
+    await run(engine, "auto")
+    rows = {row["subject_id"]: row for row in engine.db.rows(engine.pid)}
+    assert rows[1]["status"] == "failed"
+    assert rows[2]["status"] == "resolve_failed"
+    assert rows[2]["resolution"]["retryable"] is True

@@ -50,6 +50,10 @@ class Database:
                 """CREATE INDEX IF NOT EXISTS entries_migrated_target
                 ON entries(profile, json_extract(item, '$.uuid')) WHERE status='migrated'"""
             )
+            db.execute(
+                """CREATE INDEX IF NOT EXISTS entries_profile_scan_status
+                ON entries(profile, scan, status, subject_id)"""
+            )
 
     @contextmanager
     def connect(self):
@@ -74,36 +78,36 @@ class Database:
             return dict(row) if row else None
 
     def import_snapshot(self, pid, scan, sources):
+        timestamp = now()
+        rows = [(pid, source["subject_id"], encode(source), scan, timestamp) for source in sources]
         with self.connect() as db:
-            for source in sources:
-                source_json = encode(source)
-                # 检查条目是否已存在且已完成迁移
-                existing = db.execute(
-                    "SELECT source, status FROM entries WHERE profile=? AND subject_id=?",
-                    (pid, source["subject_id"]),
-                ).fetchone()
-
-                if (
-                    existing
-                    and existing["status"] == "migrated"
-                    and existing["source"] == source_json
-                ):
-                    # 已完成且数据未变化，仅更新scan标记，保持migrated状态
-                    db.execute(
-                        "UPDATE entries SET scan=?, updated_at=? WHERE profile=? AND subject_id=?",
-                        (scan, now(), pid, source["subject_id"]),
-                    )
-                else:
-                    # 新条目或数据有变化，按原逻辑处理
-                    db.execute(
-                        """INSERT INTO entries(profile,subject_id,source,scan,updated_at)
-                        VALUES(?,?,?,?,?) ON CONFLICT(profile,subject_id) DO UPDATE SET
-                        source=excluded.source, scan=excluded.scan, plan=NULL,
-                        status='pending',stage='',error='',subject_detail=NULL,
-                        resolution=CASE WHEN json_extract(entries.resolution,'$.basis')='manual'
-                        THEN entries.resolution ELSE NULL END,updated_at=excluded.updated_at""",
-                        (pid, source["subject_id"], source_json, scan, now()),
-                    )
+            db.executemany(
+                """INSERT INTO entries(profile,subject_id,source,scan,updated_at)
+                VALUES(?,?,?,?,?) ON CONFLICT(profile,subject_id) DO UPDATE SET
+                source=excluded.source,
+                scan=excluded.scan,
+                plan=CASE
+                    WHEN entries.status='migrated' AND entries.source=excluded.source
+                    THEN entries.plan ELSE NULL END,
+                status=CASE
+                    WHEN entries.status='migrated' AND entries.source=excluded.source
+                    THEN entries.status ELSE 'pending' END,
+                stage=CASE
+                    WHEN entries.status='migrated' AND entries.source=excluded.source
+                    THEN entries.stage ELSE '' END,
+                error=CASE
+                    WHEN entries.status='migrated' AND entries.source=excluded.source
+                    THEN entries.error ELSE '' END,
+                subject_detail=CASE
+                    WHEN entries.status='migrated' AND entries.source=excluded.source
+                    THEN entries.subject_detail ELSE NULL END,
+                resolution=CASE
+                    WHEN (entries.status='migrated' AND entries.source=excluded.source)
+                    OR json_extract(entries.resolution,'$.basis')='manual'
+                    THEN entries.resolution ELSE NULL END,
+                updated_at=excluded.updated_at""",
+                rows,
+            )
             db.execute("UPDATE profiles SET scan=?,export_complete=1 WHERE id=?", (scan, pid))
 
     def rows(self, pid, *, subject_id=None):
@@ -209,6 +213,8 @@ class Database:
             )
 
     def update(self, pid, sid, **fields):
+        if not fields:
+            return
         allowed = {
             "item",
             "plan",

@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 import uuid
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -487,9 +488,61 @@ class Migrator:
                     item = None
                     try:
                         plan_collection(source, None, self.import_date)
-                        if row["item"]:
-                            item = await neo.refresh_item(row["item"])
+                    except AppError as error:
+                        if type(source.get("private")) is not bool:
+                            self.db.update(
+                                self.pid,
+                                sid,
+                                status="blocked_private_visibility",
+                                stage="resolve",
+                                error=str(error),
+                            )
                         else:
+                            self.db.update(
+                                self.pid,
+                                sid,
+                                status="failed",
+                                stage="preview",
+                                error=str(error),
+                            )
+                        return
+                    if row["item"]:
+                        try:
+                            item = await neo.refresh_item(row["item"])
+                        except DeadlineExceeded:
+                            if quick:
+                                deferred.add(sid)
+                                return
+                            resolution_timed_out(sid)
+                            return
+                        except (AuthError, Cancelled):
+                            raise
+                        except AppError as error:
+                            if quick:
+                                deferred.add(sid)
+                                return
+                            result = dict(row.get("resolution") or {})
+                            if isinstance(error, RequestFailed) and error.status in (
+                                None,
+                                408,
+                                429,
+                                500,
+                                502,
+                                503,
+                                504,
+                            ):
+                                result["retryable"] = True
+                            self.db.update(
+                                self.pid,
+                                sid,
+                                status="resolve_failed",
+                                stage="resolve",
+                                error=str(error),
+                                resolution=result or None,
+                            )
+                            return
+                    else:
+                        try:
                             # Search existing items in the quick pass too, so a
                             # stalled fetch cannot hold searchable rows behind
                             # the final pass's long polling slots.
@@ -532,28 +585,38 @@ class Migrator:
                             if item is None:
                                 deferred.add(sid)
                                 return
-                    except DeadlineExceeded:
-                        if quick:
-                            deferred.add(sid)
+                        except DeadlineExceeded:
+                            if quick:
+                                deferred.add(sid)
+                                return
+                            resolution_timed_out(sid)
                             return
-                        resolution_timed_out(sid)
-                        return
-                    except (AuthError, Cancelled):
-                        raise
-                    except AppError as error:
-                        if type(source.get("private")) is not bool:
-                            self.db.update(
-                                self.pid,
-                                sid,
-                                status="blocked_private_visibility",
-                                stage="resolve",
-                                error=str(error),
-                            )
-                            return
-                        miss = "未找到该条目" in str(error) or "不支持该来源" in str(error)
-                        if quick and not miss:
-                            deferred.add(sid)
-                            return
+                        except (AuthError, Cancelled):
+                            raise
+                        except AppError as error:
+                            miss = "未找到该条目" in str(error) or "不支持该来源" in str(error)
+                            if quick and not miss:
+                                deferred.add(sid)
+                                return
+                            if not miss:
+                                previous = dict(
+                                    self._resolutions.get(sid) or row.get("resolution") or {}
+                                )
+                                result = decision(
+                                    "transient",
+                                    str(error),
+                                    previous.get("candidates", []),
+                                    retryable=True,
+                                )
+                                self.db.update(
+                                    self.pid,
+                                    sid,
+                                    status="resolve_failed",
+                                    stage="resolve",
+                                    error=str(error),
+                                    resolution=result,
+                                )
+                                return
                     if item is None:
                         async with claim_lock:
                             taken = set(claims)
@@ -613,29 +676,47 @@ class Migrator:
                         message="已确认对应作品。",
                     )
                     self.db.update(self.pid, sid, item=item, resolution=result)
-                    item, current = await neo.shelf(item)
-                    # shelf() 可能跟随合并跳转到另一条作品，需要重新登记映射。
-                    item = await self.claim_item(
-                        neo,
-                        sid,
-                        subject,
-                        item,
-                        claims,
-                        claim_lock,
-                        allow_selected=manual_mapping,
-                    )
-                    if item is None:
-                        self.db.update(
-                            self.pid,
+                    try:
+                        item, current = await neo.shelf(item)
+                        # shelf() 可能跟随合并跳转到另一条作品，需要重新登记映射。
+                        item = await self.claim_item(
+                            neo,
                             sid,
-                            item=None,
-                            plan=None,
-                            status="conflict",
-                            stage="mapping",
-                            error="作品合并后需要重新确认对应的作品或版本。",
+                            subject,
+                            item,
+                            claims,
+                            claim_lock,
+                            allow_selected=manual_mapping,
                         )
-                        return
-                    plan = plan_collection(source, current, self.import_date, tag_names=tag_names)
+                        if item is None:
+                            conflict = dict(result)
+                            conflict.update(
+                                code="ambiguous",
+                                retryable=False,
+                                message="作品合并后需要重新确认对应的作品或版本。",
+                            )
+                            conflict.pop("item", None)
+                            self.db.update(
+                                self.pid,
+                                sid,
+                                item=None,
+                                plan=None,
+                                status="conflict",
+                                stage="mapping",
+                                error=conflict["message"],
+                                resolution=conflict,
+                            )
+                            return
+                        plan = plan_collection(
+                            source, current, self.import_date, tag_names=tag_names
+                        )
+                    except (AuthError, Cancelled):
+                        raise
+                    except AppError as error:
+                        self.db.update(
+                            self.pid, sid, status="failed", stage="preview", error=str(error)
+                        )
+                        raise
                     self.db.update(
                         self.pid, sid, item=item, plan=plan, status="ready", stage="", error=""
                     )
@@ -650,6 +731,7 @@ class Migrator:
                     limit=write_limit,
                     claims=claims,
                     claim_lock=claim_lock,
+                    tag_names=tag_names,
                 )
             except (AppError, asyncio.CancelledError) as error:
                 if fatal is None:
@@ -679,8 +761,6 @@ class Migrator:
             )
         ]
         if remaining:
-            import time
-
             final_deadline = neo.clock() + RESOLVE_FINAL_TIMEOUT
             # 前端需要Unix时间戳（秒），计算实际的截止时间
             unix_deadline = time.time() + RESOLVE_FINAL_TIMEOUT
@@ -692,16 +772,19 @@ class Migrator:
                 countdown_deadline=unix_deadline,
                 phase_start_time=start_time,
             )
-            await asyncio.gather(*(process(row, False) for row in remaining))
-            if fatal:
-                raise fatal
-            # 清除倒计时标记
-            self.job.pop("countdown_deadline", None)
-            self.job.pop("phase_start_time", None)
-            self.job.pop("phase_start_time", None)
+            try:
+                await asyncio.gather(*(process(row, False) for row in remaining))
+                if fatal:
+                    raise fatal
+            finally:
+                # 清除倒计时标记
+                self.job.pop("countdown_deadline", None)
+                self.job.pop("phase_start_time", None)
         neo.checkpoint()
 
-    async def migrate(self, neo, rows=None, stop=None, limit=None, claims=None, claim_lock=None):
+    async def migrate(
+        self, neo, rows=None, stop=None, limit=None, claims=None, claim_lock=None, tag_names=None
+    ):
         manage_progress = rows is None
         if manage_progress:
             # 只在独立迁移时统一判重；自动迁移由 claim_item 逐条登记映射，
@@ -709,14 +792,15 @@ class Migrator:
             self.block_collisions()
             rows = [r for r in self.db.rows(self.pid) if r["status"] in {"ready", "skipped"}]
             self.job.update(done=0, total=len(rows), message="正在迁移，每项写入后都会核对结果…")
-        tag_names = await neo.tag_names() if rows else {}
-        # Saved previews may have reserved names that have not been written yet.
-        for row in rows:
-            for tag in row["plan"]["after"]["tags"]:
-                key = normalize_tag_key(tag)
-                if key:  # 只保留有效的标签
-                    tag_names.setdefault(key, tag)
-        self.reserve_tag_names(tag_names, rows)
+        if tag_names is None:
+            tag_names = await neo.tag_names() if rows else {}
+            # Saved previews may have reserved names that have not been written yet.
+            for row in rows:
+                for tag in row["plan"]["after"]["tags"]:
+                    key = normalize_tag_key(tag)
+                    if key:  # 只保留有效的标签
+                        tag_names.setdefault(key, tag)
+            self.reserve_tag_names(tag_names, rows)
         limit = limit if limit is not None else asyncio.Semaphore(WRITE_CONCURRENCY)
         stop = stop if stop is not None else asyncio.Event()
         fatal = None

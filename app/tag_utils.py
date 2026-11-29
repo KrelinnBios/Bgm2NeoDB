@@ -130,7 +130,7 @@ def find_similar_tag(tag, existing_tags, max_distance=1):
         return None
 
     # 只对纯英文字母标签进行检测（可以包含空格）
-    if not all(c.isalpha() or c.isspace() for c in tag):
+    if not all((c.isascii() and c.isalpha()) or c.isspace() for c in tag):
         return None
 
     for existing_key in existing_tags:
@@ -139,7 +139,7 @@ def find_similar_tag(tag, existing_tags, max_distance=1):
             continue
 
         # 只和同样是英文字母的标签比较
-        if not all(c.isalpha() or c.isspace() for c in existing_key):
+        if not all((c.isascii() and c.isalpha()) or c.isspace() for c in existing_key):
             continue
 
         # 使用 Damerau-Levenshtein 距离，可以识别相邻字符交换

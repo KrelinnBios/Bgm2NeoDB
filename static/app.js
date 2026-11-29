@@ -34,8 +34,9 @@ function updateStatusSelection(){
   for(const button of $("status-counts").children)button.setAttribute("aria-pressed",String($("filter").value==="group:"+button.dataset.group));
 }
 const fieldNames = {shelf_type:"收藏状态",visibility:"可见性",rating_grade:"评分",comment_text:"短评",tags:"标签"};
-let page=1, lastState=null, busy=false, pauseRequested=false, signature="", searchTimer, dialogPagePosition=null;
+let page=1, lastState=null, busy=false, pauseRequested=false, signature="", searchTimer, dialogPagePosition=null, entriesSeq=0, pollFailed=false;
 function notice(text, error=false){$("notice").textContent=text;$("notice").hidden=!text;$("notice").classList.toggle("warning",error);}
+function safeHttpUrl(url){return typeof url==="string"&&/^https?:\/\//i.test(url)?url:null;}
 async function api(path, body, signal){
   const options=body===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json","X-CSRF-Token":csrf},body:JSON.stringify(body)};
   if(signal)options.signal=signal;
@@ -74,7 +75,8 @@ function detail(row){
   const box=$("detail-content");box.replaceChildren();
   const links=element("div",undefined,"detail-links");
   for(const [name,url] of [["Bangumi 原条目",row.source_url],["NeoDB 对应条目",row.target_url]]){
-    if(!url)continue;const a=element("a",name,"button secondary");a.href=url;a.target="_blank";a.rel="noopener noreferrer";links.append(a);
+    const safeUrl=safeHttpUrl(url);
+    if(!safeUrl)continue;const a=element("a",name,"button secondary");a.href=safeUrl;a.target="_blank";a.rel="noopener noreferrer";links.append(a);
   }
   const platform=String(row.source_platform||"").toLowerCase();
   let createType={1:"Edition",3:"Album",4:"Game"}[row.source_type];
@@ -86,7 +88,7 @@ function detail(row){
     else if(/performance|stage|concert|live|舞台|演唱会|现场/.test(platform))createType="Performance";
     else createType=null;
   }
-  const neoInstance=lastState?.neodb?.instance;
+  const neoInstance=safeHttpUrl(lastState?.neodb?.instance);
   if(createType&&neoInstance){
     const create=element("a","在 NeoDB 创建条目","button secondary");
     create.href=`${neoInstance.replace(/\/$/,"")}/catalog/create/${createType}?title=${encodeURIComponent(row.title)}`;
@@ -109,11 +111,11 @@ function detail(row){
     if(incompleteHint)showFeedback(incompleteHint,true);
     const mapAction=async(button,label,fn)=>{
       if(busy){showFeedback("正在处理上一项操作，请稍候再试。",true);return;}
-      busy=true;const original=button.textContent;
+      busy=true;let ok=false;const original=button.textContent;
       for(const control of mapBox.querySelectorAll("button,input"))control.disabled=true;
       button.textContent=label;showFeedback(label);
-      try{await fn();await refresh(true);}catch(error){showFeedback(error.message,true);}
-      finally{busy=false;button.textContent=original;for(const control of mapBox.querySelectorAll("button,input"))control.disabled=false;await refresh().catch(()=>{});}
+      try{await fn();ok=true;}catch(error){showFeedback(error.message,true);}
+      finally{busy=false;button.textContent=original;for(const control of mapBox.querySelectorAll("button,input"))control.disabled=false;await refresh(ok).catch(()=>{});}
     };
     const searchBtn=element("button","重新查找候选","secondary");searchBtn.type="button";
     const list=element("ul",undefined,"map-list");
@@ -122,7 +124,8 @@ function detail(row){
       if(!res.candidates.length)list.append(element("li","未找到候选条目，可粘贴作品外链，让 NeoDB 抓取并创建条目。","muted"));
       for(const candidate of res.candidates){
         const li=element("li"),info=element("a",`${candidate.title}（${candidate.type}）${res.exact===candidate.url?" · 已匹配":""}`);
-        info.href=candidate.url;info.target="_blank";info.rel="noopener noreferrer";
+        const candidateUrl=safeHttpUrl(candidate.url);
+        if(candidateUrl){info.href=candidateUrl;info.target="_blank";info.rel="noopener noreferrer";}
         const details=element("div",undefined,"candidate-details");details.append(info);
         const metadata=candidate.metadata||{},facts=[];
         const date=metadata.release_date||metadata.year||metadata.release_year;
@@ -154,45 +157,53 @@ function detail(row){
     const input=element("input");input.type="text";input.id="map-url";input.value=row.resolution?.pending_url||"";input.placeholder="https://bgm.tv/subject/…";
     const inputLabel=element("label","粘贴作品链接（NeoDB 或外部来源）","map-input-label");inputLabel.htmlFor=input.id;
     const linkBtn=element("button","按链接导入","secondary");linkBtn.type="button";
-    linkBtn.onclick=()=>mapAction(linkBtn,"正在解析链接…",async()=>{
+    linkBtn.onclick=()=>{
       const value=input.value.trim();
       if(!value){showFeedback("请先粘贴 NeoDB 条目链接或外部来源链接。",true);return;}
-      const deadline=Date.now()+60000,controller=new AbortController();
-      let message="正在提交给 NeoDB 解析链接…",retryTimer;
-      const updateCountdown=()=>{
-        showFeedback(message);
-        feedback.append(element("span",` 剩余 ${Math.max(0,Math.ceil((deadline-Date.now())/1000))} 秒`,"map-countdown"));
-      };
-      updateCountdown();
-      const countdown=setInterval(updateCountdown,1000);
-      let timeout;
-      const expired=new Promise((_,reject)=>{timeout=setTimeout(()=>{
-        controller.abort();
-        reject(new Error("等待已满 60 秒，已停止自动重试。"));
-      },60000);});
-      try{
-        await Promise.race([expired,(async()=>{
-          let result=await api(`/api/map/${row.id}`,{url:value},controller.signal);
-          while(result.pending){
-            message="NeoDB 正在抓取该外链，稍后会自动重试。";updateCountdown();
-            await new Promise(resolve=>{retryTimer=setTimeout(resolve,Math.max(15,Number(result.retry_after)||15)*1000);});
-            if(Date.now()>=deadline||controller.signal.aborted)return;
-            result=await api(`/api/map/${row.id}/pending`,undefined,controller.signal);
-          }
-        })()]);
-        if(Date.now()>=deadline)throw new Error("等待已满 60 秒，已停止自动重试。");
-      }catch(error){
-        const isTimeout=controller.signal.aborted;
-        const message=isTimeout?"等待已满 60 秒，已停止自动重试。":error.message;
-        const needsManualCreation=isTimeout||/不支持该来源|链接格式不正确/.test(error.message);
-        const suffix=needsManualCreation?" 请在 NeoDB 手动创建该条目，再粘贴 NeoDB 条目链接。":"";
-        throw new Error(message+suffix);
-      }finally{
-        clearTimeout(timeout);clearTimeout(retryTimer);clearInterval(countdown);
-      }
-      await api(`/api/jobs/item/${row.id}`,{import_date:$("import-date").checked});
-      $("detail-dialog").close();
-    });
+      return mapAction(linkBtn,"正在解析链接…",async()=>{
+        const deadline=Date.now()+60000,controller=new AbortController();
+        let message="正在提交给 NeoDB 解析链接…",retryTimer,closedByUser=false;
+        const onClose=()=>{closedByUser=true;controller.abort();clearTimeout(retryTimer);};
+        $("detail-dialog").addEventListener("close",onClose,{once:true});
+        const updateCountdown=()=>{
+          showFeedback(message);
+          feedback.append(element("span",` 剩余 ${Math.max(0,Math.ceil((deadline-Date.now())/1000))} 秒`,"map-countdown"));
+        };
+        updateCountdown();
+        const countdown=setInterval(updateCountdown,1000);
+        let timeout;
+        const expired=new Promise((_,reject)=>{timeout=setTimeout(()=>{
+          controller.abort();
+          reject(new Error("等待已满 60 秒，已停止自动重试。"));
+        },60000);});
+        try{
+          await Promise.race([expired,(async()=>{
+            let result=await api(`/api/map/${row.id}`,{url:value},controller.signal);
+            while(result.pending){
+              message="NeoDB 正在抓取该外链，稍后会自动重试。";updateCountdown();
+              await new Promise(resolve=>{retryTimer=setTimeout(resolve,Math.max(15,Number(result.retry_after)||15)*1000);});
+              if(closedByUser||Date.now()>=deadline||controller.signal.aborted)return;
+              result=await api(`/api/map/${row.id}/pending`,undefined,controller.signal);
+            }
+          })()]);
+          if(closedByUser)return;
+          if(Date.now()>=deadline)throw new Error("等待已满 60 秒，已停止自动重试。");
+        }catch(error){
+          if(closedByUser)return;
+          const isTimeout=controller.signal.aborted;
+          const errMessage=isTimeout?"等待已满 60 秒，已停止自动重试。":error.message;
+          const needsManualCreation=isTimeout||/不支持该来源|链接格式不正确/.test(error.message);
+          const suffix=needsManualCreation?" 请在 NeoDB 手动创建该条目，再粘贴 NeoDB 条目链接。":"";
+          throw new Error(errMessage+suffix);
+        }finally{
+          $("detail-dialog").removeEventListener("close",onClose);
+          clearTimeout(timeout);clearTimeout(retryTimer);clearInterval(countdown);
+        }
+        if(closedByUser)return;
+        await api(`/api/jobs/item/${row.id}`,{import_date:$("import-date").checked});
+        $("detail-dialog").close();
+      });
+    };
     input.onkeydown=event=>{if(event.key==="Enter"){event.preventDefault();linkBtn.click();}};
     const linkRow=element("div",undefined,"map-link");linkRow.append(input,linkBtn);
     const candidateHeading=element("div",undefined,"candidate-heading");candidateHeading.append(element("strong","候选条目"),searchBtn);
@@ -209,7 +220,11 @@ function detail(row){
   openDialog($("detail-dialog"));
 }
 async function loadEntries(){
-  const result=await api(`/api/entries?page=${page}&filter=${$("filter").value}&q=${encodeURIComponent($("search").value)}`);
+  const seq=++entriesSeq;
+  const result=await api(`/api/entries?page=${page}&filter=${encodeURIComponent($("filter").value)}&q=${encodeURIComponent($("search").value)}`);
+  if(seq!==entriesSeq)return;
+  const pages=Math.max(1,Math.ceil(result.total/30));
+  if(page>pages){page=pages;return loadEntries();}
   const body=$("entries");body.replaceChildren();
   for(const row of result.entries){
     const tr=element("tr"),title=element("td",row.title);title.append(element("small",`#${row.id}${row.private?" · 私密收藏":""}`));
@@ -223,7 +238,7 @@ async function loadEntries(){
     tr.append(title,source,after,state,action);body.append(tr);
   }
   $("empty").hidden=!!result.entries.length;
-  const pages=Math.max(1,Math.ceil(result.total/30));$("page-label").textContent=`共 ${result.total} 项 · 第 ${page} / ${pages} 页`;
+  $("page-label").textContent=`共 ${result.total} 项 · 第 ${page} / ${pages} 页`;
   $("prev").disabled=page<=1;$("next").disabled=page>=pages;
 }
 async function refresh(force=false){
@@ -245,10 +260,12 @@ async function refresh(force=false){
   $("workspace-title").textContent=running?"正在处理你的收藏":state.has_snapshot?"查看迁移进度与结果":connected?"账号已连接，开始自动迁移":"连接账号后，扫描你的收藏";
   $("progress-box").hidden=!running&&!state.job.message;
   // 处理倒计时
-  if(state.job.countdown_deadline){
+  if(running&&state.job.countdown_deadline){
     if(!countdownInterval){
       countdownInterval=setInterval(()=>{
-        const remaining=Math.max(0,Math.ceil(state.job.countdown_deadline-Date.now()/1000));
+        const deadline=lastState?.job?.countdown_deadline;
+        if(!deadline)return;
+        const remaining=Math.max(0,Math.ceil(deadline-Date.now()/1000));
         $("job-label").textContent=`快速条目已处理，正在处理剩余条目（剩余 ${remaining} 秒）；已开始写入的条目会继续核对…`;
       },1000);
     }
@@ -270,8 +287,8 @@ async function refresh(force=false){
   if(force||nextSignature!==signature){signature=nextSignature;if(state.has_snapshot)await loadEntries();}
 }
 async function action(fn){
-  if(busy)return;busy=true;
-  try{await fn();await refresh(true);}catch(error){notice(error.message,true);}finally{busy=false;await refresh().catch(()=>{});}
+  if(busy)return;busy=true;let ok=false;
+  try{await fn();ok=true;}catch(error){notice(error.message,true);}finally{busy=false;await refresh(ok).catch(()=>{});}
 }
 for(const button of document.querySelectorAll(".close"))button.onclick=()=>button.closest("dialog").close();
 for(const dialog of document.querySelectorAll("dialog"))dialog.addEventListener("close",restoreDialogPagePosition);
@@ -293,17 +310,18 @@ const searchInput=$("search"),clearSearch=$("clear-search");
 function updateSearchClear(){clearSearch.hidden=!searchInput.value;}
 searchInput.oninput=()=>{updateSearchClear();clearTimeout(searchTimer);searchTimer=setTimeout(()=>{page=1;loadEntries().catch(e=>notice(e.message,true));},250);};
 clearSearch.onclick=()=>{searchInput.value="";updateSearchClear();searchInput.dispatchEvent(new Event("input",{bubbles:true}));searchInput.focus();};
-$("prev").onclick=()=>{page--;loadEntries().catch(e=>notice(e.message,true));};$("next").onclick=()=>{page++;loadEntries().catch(e=>notice(e.message,true));};
+$("prev").onclick=()=>{page=Math.max(1,page-1);loadEntries().catch(e=>notice(e.message,true));};$("next").onclick=()=>{page++;loadEntries().catch(e=>notice(e.message,true));};
 async function poll(){
   try{
     await refresh();
+    if(pollFailed){pollFailed=false;notice("");}
     // 检查是否有遗留的滚动锁定但没有打开的对话框
     if(document.body.classList.contains("dialog-scroll-locked")&&!document.querySelector("dialog[open]")){
       document.body.classList.remove("dialog-scroll-locked");
       document.body.style.removeProperty("--dialog-scroll-top");
       dialogPagePosition=null;
     }
-  }catch(error){notice(error.message,true);}
+  }catch(error){pollFailed=true;notice(error.message,true);}
   setTimeout(poll,2000);
 }
 poll();

@@ -94,10 +94,10 @@ def normalized_mark(mark):
         or mark["visibility"] not in (0, 1, 2)
     ):
         raise AppError("NeoDB 收藏状态或可见性无法确认。")
-    rating = mark["rating_grade"] or 0
+    rating = 0 if mark["rating_grade"] is None else mark["rating_grade"]
     if type(rating) is not int or not 0 <= rating <= 10:
         raise AppError("NeoDB 评分格式无法确认。")
-    comment = mark["comment_text"] or ""
+    comment = "" if mark["comment_text"] is None else mark["comment_text"]
     if not isinstance(comment, str):
         raise AppError("NeoDB 短评格式无法确认。")
     return {

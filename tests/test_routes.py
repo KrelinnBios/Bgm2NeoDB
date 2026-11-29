@@ -411,3 +411,39 @@ async def test_external_link_failure_preserves_existing_mapping(mapping_web, ser
         assert response.status_code == 400
         assert engine.db.rows(engine.pid) == before
     assert not server.writes
+
+
+async def test_pending_external_link_does_not_promote_unconfirmed_item_to_manual(
+    mapping_web, server
+):
+    client, engine, headers = mapping_web
+    engine.db.update(
+        engine.pid,
+        1,
+        item=catalog_item(2),
+        status="conflict",
+        resolution={"code": "ambiguous", "candidates": [catalog_item(2)]},
+    )
+    original = server.handler
+
+    def handle(request):
+        if request.url.path == "/api/catalog/fetch":
+            return httpx.Response(202)
+        return original(request)
+
+    server.handler = handle
+    response = await client.post(
+        "/api/map/1", json={"url": "https://bgm.tv/subject/123"}, headers=headers
+    )
+    assert response.status_code == 200
+    assert response.json()["pending"] is True
+    row = engine.db.rows(engine.pid, subject_id=1)[0]
+    assert row["resolution"].get("basis") is None
+
+
+async def test_negative_content_length_returns_400(mapping_web):
+    client, _, headers = mapping_web
+    response = await client.post(
+        "/api/pause", content=b"{}", headers={**headers, "Content-Length": "-1"}
+    )
+    assert response.status_code == 400

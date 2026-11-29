@@ -125,3 +125,11 @@ class TestMergeTags:
         assert result["avg"] == "AVG"
         # Web 保留
         assert result["web"] == "Web"
+
+    def test_chinese_tags_not_fuzzy_merged(self):
+        """4 字及以上且仅差 1 字的中文标签不能被模糊合并"""
+        result = merge_tags(["日本动画", "校园喜剧"], ["日本漫画", "校园悲剧"], {})
+        assert set(result.values()) == {"日本动画", "校园喜剧", "日本漫画", "校园悲剧"}
+        # 英文拼写错误仍然合并
+        eng = merge_tags(["Android"], ["Andriod"], {})
+        assert list(eng.values()) == ["Android"]

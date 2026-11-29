@@ -99,7 +99,7 @@ class NeoDB(APIClient):
                 or "get" not in schema["paths"]["/api/me/tag/"]
             ):
                 raise KeyError()
-        except (KeyError, TypeError):
+        except (KeyError, TypeError, AttributeError):
             raise AppError("此 NeoDB 实例的收藏或标签接口不兼容，已停止迁移。") from None
 
     async def tag_names(self):
@@ -172,7 +172,11 @@ class NeoDB(APIClient):
                     and label["text"].strip()
                 ):
                     titles.append(label["text"])
-        title = data.get("title") or "未命名作品"
+        title = (
+            data.get("title")
+            if isinstance(data.get("title"), str) and data.get("title").strip()
+            else "未命名作品"
+        )
         return {
             "uuid": uid,
             "url": same_origin_url(self.base, url),
@@ -367,6 +371,7 @@ class NeoDB(APIClient):
                 if gap > 0:
                     await self.pause(gap, deadline)
                 async with self._fetch_gate:
+                    self.checkpoint(deadline)
                     gap = self._next_fetch - self.clock()
                     if gap > 0:
                         await self.pause(gap, deadline)

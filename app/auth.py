@@ -46,9 +46,10 @@ async def validate_instance(value):
         # 只拦截会打到本机或内网的地址；代理软件的 Fake IP（如 198.18.0.0/15）需要放行
         for addr_info in addresses:
             ip = ipaddress.ip_address(addr_info[4][0])
+            ip = getattr(ip, "ipv4_mapped", None) or ip
             if ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified:
                 raise ValueError()
-            if ip in LOCAL_NETWORKS:
+            if any(ip in net for net in LOCAL_NETWORKS):
                 raise ValueError()
     except (ValueError, OSError):
         raise AppError("请输入可访问的 HTTPS NeoDB 公网实例地址，不包含路径或端口。") from None
@@ -62,6 +63,7 @@ class CredentialStore:
         self.namespace = namespace
         self.backend = backend
         self.memory = {}
+        self._checked = set()
         self.warning = ""
         if backend is keyring:
             try:
@@ -85,9 +87,12 @@ class CredentialStore:
     def get(self, key):
         if key in self.memory:
             return self.memory[key]
+        if key in self._checked or self.backend is None:
+            return None
         try:
             raw = self.backend.get_password(self.namespace, key)
             value = json.loads(raw) if raw else None
+            self._checked.add(key)
             if value:
                 self.memory[key] = value
             return value
@@ -97,6 +102,9 @@ class CredentialStore:
 
     def put(self, key, value):
         self.memory[key] = value
+        self._checked.add(key)
+        if self.backend is None:
+            return
         try:
             self.backend.set_password(self.namespace, key, json.dumps(value))
         except Exception:
@@ -105,10 +113,12 @@ class CredentialStore:
     def clear(self, key):
         self.memory.pop(key, None)
         if self.backend is None:
+            self._checked.add(key)
             return
         try:
             if self.backend.get_password(self.namespace, key):
                 self.backend.delete_password(self.namespace, key)
+            self._checked.add(key)
         except Exception:
             raise AppError("系统凭证库暂时不可用，无法确认已移除保存的连接。") from None
 
@@ -161,8 +171,9 @@ class OAuth:
         pending = self.pending
         if (
             not pending
+            or not code
             or not secrets.compare_digest(state, pending["state"])
-            or session != pending["session"]
+            or not secrets.compare_digest(session, pending["session"])
             or time.monotonic() > pending["expires"]
         ):
             raise AppError("授权回调无效或已过期，请重新连接 NeoDB。")

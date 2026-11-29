@@ -3,6 +3,7 @@ import hashlib
 import mimetypes
 import secrets
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -48,7 +49,7 @@ class MapInput(BaseModel):
 
 
 def create_app(data=DATA, credentials=None, bangumi_factory=None, neodb_factory=None):
-    namespace = "Bgm2NeoDB:" + hashlib.sha256(str(data.resolve()).encode()).hexdigest()[:16]
+    namespace = "Bgm2NeoDB:" + hashlib.sha256(str(Path(data).resolve()).encode()).hexdigest()[:16]
     store = credentials or CredentialStore(namespace)
     factories = {}
     if bangumi_factory:
@@ -91,10 +92,13 @@ def create_app(data=DATA, credentials=None, bangumi_factory=None, neodb_factory=
             ):
                 return JSONResponse({"error": "页面验证失败，请刷新后重试。"}, status_code=403)
             try:
-                if int(request.headers.get("content-length", "0")) > 8192:
-                    return JSONResponse({"error": "提交内容过长。"}, status_code=413)
+                length = int(request.headers.get("content-length", "0"))
             except ValueError:
                 return JSONResponse({"error": "请求格式错误。"}, status_code=400)
+            if length < 0:
+                return JSONResponse({"error": "请求格式错误。"}, status_code=400)
+            if length > 8192:
+                return JSONResponse({"error": "提交内容过长。"}, status_code=413)
         response = await call_next(request)
         csp_nonce = getattr(request.state, "csp_nonce", None)
         nonce_part = f" 'nonce-{csp_nonce}'" if csp_nonce else ""
@@ -142,13 +146,14 @@ def create_app(data=DATA, credentials=None, bangumi_factory=None, neodb_factory=
         if not engine.job["running"]:
             engine.select_profile()
         bgm, neo = engine.accounts()
+        profile = engine.db.profile(engine.pid) if engine.pid else None
         return {
             "bangumi": bgm["user"] if bgm else None,
             "neodb": {"user": neo["user"], "instance": neo["instance"]} if neo else None,
             "warning": store.warning,
             "job": engine.job,
             "summary": engine.report(),
-            "has_snapshot": bool(engine.pid and engine.db.profile(engine.pid)["export_complete"]),
+            "has_snapshot": bool(profile and profile["export_complete"]),
         }
 
     @app.post("/api/connect/bangumi")
@@ -308,8 +313,8 @@ def create_app(data=DATA, credentials=None, bangumi_factory=None, neodb_factory=
                 engine.db.update(
                     engine.pid,
                     sid,
-                    status="conflict" if result["code"] == "ambiguous" else "resolve_failed",
-                    error=result["message"],
+                    status="conflict" if result.get("code") == "ambiguous" else "resolve_failed",
+                    error=result.get("message", ""),
                     stage="resolve",
                 )
             return {
@@ -337,11 +342,11 @@ def create_app(data=DATA, credentials=None, bangumi_factory=None, neodb_factory=
 
     async def save_mapping(sid, url):
         row = row_by_id(sid)
-        if not engine.accounts()[1]:
+        _, target = engine.accounts()
+        if not target:
             raise AppError("请先连接 NeoDB。")
-        instance = engine.accounts()[1]["instance"]
         retry_after = 15
-        async with engine.neodb_factory(instance, engine.accounts()[1]["token"]) as neo:
+        async with engine.neodb_factory(target["instance"], target["token"]) as neo:
             item = await neo.resolve_item_url(url, wait=False)
             retry_after = max(15, getattr(neo, "last_fetch_retry_after", 15))
         if item is None:
@@ -349,7 +354,6 @@ def create_app(data=DATA, credentials=None, bangumi_factory=None, neodb_factory=
             current.update(
                 {
                     "code": "fetch_pending",
-                    "basis": "manual",
                     "retryable": True,
                     "pending_url": url,
                     "message": "NeoDB 正在抓取该外链，稍后会自动重试。",
