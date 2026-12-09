@@ -47,6 +47,18 @@ def same_origin_url(base: str, target: str) -> str:
     return url
 
 
+def same_origin_request_target(base: str, target: str) -> str:
+    # Resolve and verify the original URL before discarding the authority.
+    # The HTTP client receives only an origin-relative path and query.
+    try:
+        raw_target = httpx.URL(same_origin_url(base, target)).raw_path.decode("ascii")
+    except (httpx.InvalidURL, UnicodeError):
+        raise AppError("服务器返回了无效的请求路径，已停止请求。") from None
+    if not raw_target.startswith("/") or raw_target.startswith("//"):
+        raise AppError("服务器返回了无效的请求路径，已停止请求。")
+    return raw_target
+
+
 def response_json(response: httpx.Response) -> dict:
     try:
         result = response.json()
@@ -84,6 +96,7 @@ class APIClient:
         if public_instance and transport is None:
             transport = PublicInstanceTransport(self.base, httpx.AsyncHTTPTransport(limits=limits))
         self.client = httpx.AsyncClient(
+            base_url=self.base,
             headers=headers,
             timeout=30,
             follow_redirects=False,
@@ -128,7 +141,7 @@ class APIClient:
         deadline=None,
         retry=True,
     ):
-        url = same_origin_url(self.base, path)
+        request_target = same_origin_request_target(self.base, path)
         redirects = 0
         failures = 0
         while True:
@@ -144,7 +157,7 @@ class APIClient:
             try:
                 response = await self.client.request(
                     method,
-                    url,
+                    request_target,
                     params=params,
                     json=json,
                     data=data,
@@ -166,7 +179,9 @@ class APIClient:
                         target = response_json(response).get("url")
                     if not isinstance(target, str) or not target or redirects >= 8:
                         raise AppError("服务器跳转无效或次数过多。")
-                    url = same_origin_url(self.base, urljoin(str(response.url), target))
+                    request_target = same_origin_request_target(
+                        self.base, urljoin(str(response.url), target)
+                    )
                     params = None
                     redirects += 1
                     continue
