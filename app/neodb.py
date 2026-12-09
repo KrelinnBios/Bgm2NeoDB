@@ -59,7 +59,7 @@ def item_uuid(value):
 
 class NeoDB(APIClient):
     def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+        super().__init__(*args, public_instance=True, **kwargs)
         self._fetch_gate = asyncio.Lock()
         self._next_fetch = 0
         self._fetch_retry_at = {}
