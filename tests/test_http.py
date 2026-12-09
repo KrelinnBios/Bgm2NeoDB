@@ -686,3 +686,48 @@ async def test_oauth_finish_rejects_empty_code_without_token_request(store):
         await oauth.finish(state, "", "session")
     assert len(calls) == 1
     assert oauth.pending is not None
+
+
+async def test_public_instance_transport_connects_to_checked_ip_with_original_tls_name(monkeypatch):
+    import socket
+
+    dns_calls = []
+    received = []
+
+    def lookup(host, port, *, type):
+        dns_calls.append((host, port))
+        return [(socket.AF_INET, type, 0, "", ("93.184.216.34", 443))]
+
+    def handle(request):
+        received.append((request.url, request.headers["Host"], request.extensions["sni_hostname"]))
+        return httpx.Response(200, json={"ok": True})
+
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.MockTransport(handle))
+    async with NeoDB("https://neo.example", interval=0) as api:
+        response = await api.request("GET", "/api/me", params={"page": 1})
+    assert str(response.url) == "https://neo.example/api/me?page=1"
+    assert dns_calls == [("neo.example", 443)]
+    assert received == [
+        (httpx.URL("https://93.184.216.34/api/me?page=1"), "neo.example", "neo.example")
+    ]
+
+
+async def test_public_instance_transport_stops_if_lookup_fails(monkeypatch):
+    import socket
+
+    from app.auth import CredentialStore
+
+    requests = []
+
+    def unavailable(*args, **kwargs):
+        raise OSError("Unavailable resolver")
+
+    monkeypatch.setattr(socket, "getaddrinfo", unavailable)
+    monkeypatch.setattr(
+        httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.MockTransport(requests.append)
+    )
+    oauth = OAuth(CredentialStore(backend=None))
+    with pytest.raises(AppError, match="公网地址"):
+        await oauth.begin("https://neo.example", "local-session")
+    assert not requests

@@ -10,6 +10,7 @@ import httpx
 
 from app.config import USER_AGENT
 from app.errors import AppError, AuthError, Cancelled, DeadlineExceeded, RequestFailed
+from app.public_instance import PublicInstanceTransport
 
 REDIRECTS = {301, 302, 303, 307, 308}
 TRANSIENT = {429, 500, 502, 503, 504}
@@ -63,6 +64,7 @@ class APIClient:
         token=None,
         *,
         transport=None,
+        public_instance=False,
         cancel=None,
         sleep=asyncio.sleep,
         clock=time.monotonic,
@@ -78,12 +80,15 @@ class APIClient:
         headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
         if token:
             headers["Authorization"] = f"Bearer {token}"
+        limits = httpx.Limits(max_connections=64, max_keepalive_connections=32)
+        if public_instance and transport is None:
+            transport = PublicInstanceTransport(self.base, httpx.AsyncHTTPTransport(limits=limits))
         self.client = httpx.AsyncClient(
             headers=headers,
             timeout=30,
             follow_redirects=False,
             transport=transport,
-            limits=httpx.Limits(max_connections=64, max_keepalive_connections=32),
+            limits=limits,
         )
 
     async def __aenter__(self):

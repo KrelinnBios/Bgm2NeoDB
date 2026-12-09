@@ -1,9 +1,7 @@
-import asyncio
-import ipaddress
 import json
 import secrets
-import socket
 import time
+from functools import partial
 from urllib.parse import urlencode, urlsplit
 
 import keyring
@@ -11,14 +9,7 @@ import keyring
 from app.config import CALLBACK
 from app.errors import AppError
 from app.http import APIClient, response_json
-
-# 只拦截真正的内网地址段，避免误杀代理 Fake IP
-LOCAL_NETWORKS = [
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("fc00::/7"),  # IPv6 ULA
-]
+from app.public_instance import public_addresses
 
 
 async def validate_instance(value):
@@ -38,22 +29,11 @@ async def validate_instance(value):
             or parsed.port not in (None, 443)
         ):
             raise ValueError()
-        addresses = await asyncio.to_thread(
-            socket.getaddrinfo, parsed.hostname, 443, type=socket.SOCK_STREAM
-        )
-        if not addresses:
-            raise ValueError()
-        # 只拦截会打到本机或内网的地址；代理软件的 Fake IP（如 198.18.0.0/15）需要放行
-        for addr_info in addresses:
-            ip = ipaddress.ip_address(addr_info[4][0])
-            ip = getattr(ip, "ipv4_mapped", None) or ip
-            if ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified:
-                raise ValueError()
-            if any(ip in net for net in LOCAL_NETWORKS):
-                raise ValueError()
+        hostname = parsed.hostname.encode("idna").decode("ascii").lower()
+        await public_addresses(hostname)
     except (ValueError, OSError):
         raise AppError("请输入可访问的 HTTPS NeoDB 公网实例地址，不包含路径或端口。") from None
-    return f"https://{parsed.hostname.encode('idna').decode('ascii').lower()}"
+    return f"https://{'[' + hostname + ']' if ':' in hostname else hostname}"
 
 
 class CredentialStore:
@@ -124,7 +104,7 @@ class CredentialStore:
 
 
 class OAuth:
-    def __init__(self, store, client_factory=APIClient):
+    def __init__(self, store, client_factory=partial(APIClient, public_instance=True)):
         self.store = store
         self.client_factory = client_factory
         self.pending = None
