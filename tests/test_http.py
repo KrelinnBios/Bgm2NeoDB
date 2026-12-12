@@ -731,3 +731,30 @@ async def test_public_instance_transport_stops_if_lookup_fails(monkeypatch):
     with pytest.raises(AppError, match="公网地址"):
         await oauth.begin("https://neo.example", "local-session")
     assert not requests
+
+
+async def test_http_client_receives_relative_targets_for_same_origin_links_and_redirects(
+    monkeypatch,
+):
+    captured_targets = []
+
+    def handle(request):
+        assert request.url.host == "neo.example"
+        if request.url.path.endswith("/start"):
+            return httpx.Response(302, headers={"Location": "https://neo.example/api/next?q=a%2Fb"})
+        return httpx.Response(200, json={"ok": True})
+
+    async with APIClient(
+        "https://neo.example", transport=httpx.MockTransport(handle), interval=0
+    ) as api:
+        original_request = api.client.request
+
+        async def record_target(method, target, **kwargs):
+            assert httpx.URL(target).is_relative_url
+            captured_targets.append(target)
+            return await original_request(method, target, **kwargs)
+
+        monkeypatch.setattr(api.client, "request", record_target)
+        result = await api.request("GET", "https://neo.example/api/start")
+    assert result.json() == {"ok": True}
+    assert captured_targets == ["/api/start", "/api/next?q=a%2Fb"]
