@@ -1,7 +1,7 @@
 # Bgm2NeoDB
 
 > [!IMPORTANT]
-> **本项目已停止维护。** 源代码和[最后一个版本 v1.0.16](https://github.com/KrelinnBios/Bgm2NeoDB/releases/tag/v1.0.16)仍可下载，不再提供新版本、问题修复或兼容性更新。Bangumi 或 NeoDB 的接口变更可能影响现有版本的使用。
+> 项目已停止维护，仍可下载 [v1.0.16](https://github.com/KrelinnBios/Bgm2NeoDB/releases/tag/v1.0.16)。
 
 <p align="center">
   <strong>迁移 · 本地运行 · 隐私优先</strong><br>
