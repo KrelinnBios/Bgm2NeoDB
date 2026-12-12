@@ -1,8 +1,5 @@
 # Bgm2NeoDB
 
-> [!IMPORTANT]
-> 项目已停止维护，仍可下载 [v1.0.16](https://github.com/KrelinnBios/Bgm2NeoDB/releases/tag/v1.0.16)。
-
 <p align="center">
   <strong>迁移 · 本地运行 · 隐私优先</strong><br>
   将 Bangumi 收藏迁移到 NeoDB 的本地网页工具
@@ -13,6 +10,9 @@
   <img src="https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-%E6%B5%8F%E8%A7%88%E5%99%A8-247344?style=flat-square" alt="浏览器">
   <img src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF-MIT-1f5f9c?style=flat-square" alt="MIT License">
 </p>
+
+> [!WARNING]
+> Bgm2NeoDB 已停止维护，不再发布更新。本仓库仅保留项目最终实现状态。
 
 ## 项目简介
 
